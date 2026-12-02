@@ -24,6 +24,63 @@ impl Drop for CancelOnError {
     fn drop(&mut self) { if let Some(cancel) = &self.0 { cancel.store(true, Ordering::Release); } }
 }
 
+/// 控制端在自动模式下，此刻该选哪条路。
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitialPick {
+    /// 继续等（两者都还没就绪，或要走保守路径等中继）。
+    Wait,
+    /// 用 P2P 作为初始路径。
+    P2p,
+    /// 用中继作为初始路径。
+    Relay,
+}
+
+/// 保守判据：拿不到 NAT 画像却又要跨网，盲打洞几乎不可靠。
+///
+/// `Unknown` 通常意味着对端还是旧版（不上报 NAT/不支持 `RCP2 v2`）或服务端较旧。
+/// 这种情况下两端选路策略容易不一致：本端走了 P2P、对端却在等/走中继，
+/// 于是对端会在会话握手阶段直接关掉那条 P2P，表现为
+/// `disconnected while waiting for Welcome`。
+/// 因此盲打洞时优先中继，只有中继真的失败才退回 P2P。
+pub fn blind_punch(candidates: &P2pCandidates) -> bool {
+    use rc_client_core::nat::NatType;
+    let unknown = matches!(candidates.self_nat_type, NatType::Unknown)
+        || matches!(candidates.peer_nat_type, NatType::Unknown);
+    let cross_network = candidates.peer_public_addr.is_some() || !candidates.peer_public_addrs.is_empty();
+    unknown && cross_network
+}
+
+/// 决定控制端初始路径。
+///
+/// @param blind - 是否为盲打洞（见 [`blind_punch`]）。
+/// @param elapsed - 本次选路已等待时长。
+/// @param p2p_ready - P2P 候选已打通。
+/// @param relay_ready - 中继已连通。
+/// @param relay_failed - 中继这条路已失败（不会再就绪）。
+#[allow(clippy::too_many_arguments)]
+pub fn initial_pick(blind: bool, elapsed: Duration, p2p_ready: bool, relay_ready: bool, relay_failed: bool) -> InitialPick {
+    if blind {
+        // 盲打洞：中继优先；中继不可用才退回 P2P，别让两端各走一条。
+        if relay_ready {
+            return InitialPick::Relay;
+        }
+        if relay_failed && p2p_ready {
+            return InitialPick::P2p;
+        }
+        return InitialPick::Wait;
+    }
+    if p2p_ready && elapsed < Duration::from_millis(400) {
+        return InitialPick::P2p;
+    }
+    if elapsed >= Duration::from_millis(400) && relay_ready {
+        return InitialPick::Relay;
+    }
+    if p2p_ready {
+        return InitialPick::P2p;
+    }
+    InitialPick::Wait
+}
+
 pub fn connect(candidates: P2pCandidates, mtls: SessionMtlsBundle, relay_addr: &str, token: &str, role: RelayRole) -> Result<(Box<dyn Transport>, Option<ActiveSwitch>), String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut guard = CancelOnError(Some(cancel.clone()));
@@ -31,6 +88,8 @@ pub fn connect(candidates: P2pCandidates, mtls: SessionMtlsBundle, relay_addr: &
     let (tx, rx) = mpsc::sync_channel(1);
     let bg_mtls = mtls.clone();
     let client = matches!(role, RelayRole::Client);
+    // 打洞线程会拿走 candidates：选路策略要先留一份判据。
+    let candidates_snapshot = candidates.clone();
     std::thread::Builder::new().name("rc-bridge-p2p-candidate".into()).spawn(move || {
         let result: Result<CandidateTransport, String> = (|| {
             let config = bg_mtls.to_quic_mtls_config()?;
@@ -62,6 +121,8 @@ pub fn connect(candidates: P2pCandidates, mtls: SessionMtlsBundle, relay_addr: &
         let _ = relay_tx.send(result);
     }).map_err(|e| e.to_string())?;
     let started = Instant::now();
+    let blind = client && blind_punch(&candidates_snapshot);
+    let mut relay_failed = false;
     let mut ready_p2p = None;
     let mut ready_relay = None;
     let mut p2p_buf = Vec::new();
@@ -78,18 +139,18 @@ pub fn connect(candidates: P2pCandidates, mtls: SessionMtlsBundle, relay_addr: &
         }
         if ready_relay.is_none() {
             if let Ok(result) = relay_rx.try_recv() {
-                match result { Ok(t) => ready_relay = Some(t), Err(e) => eprintln!("rc-bridge background relay: {e}") }
+                match result {
+                    Ok(t) => ready_relay = Some(t),
+                    Err(e) => { relay_failed = true; eprintln!("rc-bridge background relay: {e}") }
+                }
             }
         }
         if client {
-            // A short fast-P2P grace mirrors upstream; thereafter relay wins when ready.
-            if ready_p2p.is_some() && started.elapsed() < Duration::from_millis(400) {
-                break (ready_p2p.take().unwrap().transport, TransportPathKind::P2p, Vec::new());
+            match initial_pick(blind, started.elapsed(), ready_p2p.is_some(), ready_relay.is_some(), relay_failed) {
+                InitialPick::P2p => break (ready_p2p.take().unwrap().transport, TransportPathKind::P2p, Vec::new()),
+                InitialPick::Relay => break (ready_relay.take().unwrap(), TransportPathKind::Relay, Vec::new()),
+                InitialPick::Wait => {}
             }
-            if started.elapsed() >= Duration::from_millis(400) {
-                if let Some(t) = ready_relay.take() { break (t, TransportPathKind::Relay, Vec::new()); }
-            }
-            if let Some(t) = ready_p2p.take() { break (t.transport, TransportPathKind::P2p, Vec::new()); }
         } else {
             if let Some(t) = &mut ready_p2p {
                 if received_hello(&mut t.transport, &mut p2p_buf)? {
@@ -152,4 +213,46 @@ fn received_hello(transport: &mut Box<dyn Transport>, prebuf: &mut Vec<rc_net::N
         prebuf.push(event);
     }
     Ok(hello)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidates(self_nat: rc_client_core::nat::NatType, peer_nat: rc_client_core::nat::NatType, peer_public: Option<&str>) -> P2pCandidates {
+        P2pCandidates {
+            self_nat_type: self_nat,
+            peer_nat_type: peer_nat,
+            peer_public_addr: peer_public.map(str::to_string),
+            ..P2pCandidates::default()
+        }
+    }
+
+    #[test]
+    fn known_nat_still_allows_fast_p2p() {
+        use rc_client_core::nat::NatType;
+        let c = candidates(NatType::ConeVerified, NatType::ConeVerified, Some("1.2.3.4:9"));
+        assert!(!blind_punch(&c));
+        assert_eq!(initial_pick(false, Duration::from_millis(120), true, false, false), InitialPick::P2p);
+        assert_eq!(initial_pick(false, Duration::from_millis(450), true, true, false), InitialPick::Relay);
+    }
+
+    #[test]
+    fn unknown_nat_prefers_relay_even_if_p2p_is_ready() {
+        use rc_client_core::nat::NatType;
+        let c = candidates(NatType::Unknown, NatType::Unknown, Some("1.2.3.4:9"));
+        assert!(blind_punch(&c));
+        // 这条正是线上故障：本端 P2P 已通，对端却在等中继，握手阶段被关掉。
+        assert_eq!(initial_pick(true, Duration::from_millis(50), true, false, false), InitialPick::Wait);
+        assert_eq!(initial_pick(true, Duration::from_millis(900), true, true, false), InitialPick::Relay);
+        assert_eq!(initial_pick(true, Duration::from_millis(900), true, false, true), InitialPick::P2p);
+    }
+
+    #[test]
+    fn lan_only_unknown_nat_is_not_cross_network() {
+        use rc_client_core::nat::NatType;
+        let mut c = candidates(NatType::Unknown, NatType::Unknown, None);
+        c.peer_lan_addrs = vec!["10.0.0.5:5000".into()];
+        assert!(!blind_punch(&c), "没有公网候选就还是照常先试 P2P");
+    }
 }
