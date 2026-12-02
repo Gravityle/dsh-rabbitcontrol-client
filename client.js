@@ -69,6 +69,7 @@ window.__ModuleLoader__.load({
       hint: '点击画面后用键盘与鼠标操作远端；勾掉「发送键鼠」即停止回传。',
       inputOn: '发送键鼠',
       inputSent: '已发事件',
+      wheelSent: '滚轮',
       inputNone: '尚未连接会话，输入未发送。',
       inputDropped: '不支持的按键（未计入）',
       focusHint: '点击画面操作远端，按 Shift+Esc 返回面板',
@@ -175,6 +176,7 @@ window.__ModuleLoader__.load({
       hint: 'Click the picture to send keyboard and mouse to the device; clear “Send input” to stop.',
       inputOn: 'Send input',
       inputSent: 'Events sent',
+      wheelSent: 'Wheel',
       inputNone: 'No session yet; input was not sent.',
       inputDropped: 'Unsupported keys (not sent)',
       focusHint: 'Click the picture to control the remote device. Press Shift+Esc to return to the panel.',
@@ -560,6 +562,24 @@ window.__ModuleLoader__.load({
         const current = decoder
         if (current?.state === 'configured') return waitFor(current, 2000, () => current.flush())
       } }
+    }
+
+    /**
+     * 把一次 DOM `wheel` 事件换算成回传事件。
+     *
+     * 只取方向（±1..±3 行）：不同设备 deltaY 量级差很多（鼠标 ±100、触控板 ±1~10），
+     * 直传会让远端滚得忽快忽慢。返回空数组表示这次滚动没有可用分量。
+     *
+     * @param deltaX - 水平滚动量（像素）。
+     * @param deltaY - 垂直滚动量（像素）。
+     * @returns `{t:'mw'}` 事件数组。
+     */
+    function wheelEvents(deltaX, deltaY) {
+      const step = (value) => Math.max(-3, Math.min(3, -Math.sign(value)))
+      const events = []
+      if (deltaY !== 0) events.push({ t: 'mw', d: step(deltaY), h: false })
+      if (deltaX !== 0) events.push({ t: 'mw', d: step(deltaX), h: true })
+      return events
     }
 
     /**
@@ -1185,24 +1205,35 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         onWheelRef.current = (event) => {
           if (!sendRef.current) return
-          const step = (value) => Math.max(-3, Math.min(3, -Math.sign(value)))
-          const events = []
-          if (event.deltaY !== 0) events.push({ t: 'mw', d: step(event.deltaY), h: false })
-          if (event.deltaX !== 0) events.push({ t: 'mw', d: step(event.deltaX), h: true })
+          const events = wheelEvents(event.deltaX, event.deltaY)
           if (events.length > 0) {
             event.preventDefault()
+            statsRef.current.wheels = (statsRef.current.wheels ?? 0) + 1
             pushInput(events)
           }
         }
       }, [pushInput])
 
-      useEffect(() => {
-        const canvas = canvasRef.current
-        if (canvas === null) return undefined
+      // 滚轮监听挂在 canvas 上：React 的 onWheel 是 passive 的，preventDefault 无效，
+      // 所以必须原生注册 non-passive。用 ref 回调而不是挂载期 effect——canvas 若晚于
+      // 首帧才出现（例如支持能力异步判定），挂载期 effect 会绑到 null 再也不会重试。
+      const wheelHandlerRef = useRef(null)
+      const attachWheel = useCallback((canvas) => {
+        const previous = wheelHandlerRef.current
+        if (previous !== null) {
+          previous.canvas.removeEventListener('wheel', previous.handler)
+          wheelHandlerRef.current = null
+        }
+        canvasRef.current = canvas
+        if (canvas === null) return
         const handler = (event) => { onWheelRef.current?.(event) }
-        // 必须手动注册 non-passive：React 的 onWheel 是 passive 的，preventDefault 无效。
         canvas.addEventListener('wheel', handler, { passive: false })
-        return () => { canvas.removeEventListener('wheel', handler) }
+        wheelHandlerRef.current = { canvas, handler }
+      }, [])
+      useEffect(() => () => {
+        const previous = wheelHandlerRef.current
+        if (previous !== null) previous.canvas.removeEventListener('wheel', previous.handler)
+        wheelHandlerRef.current = null
       }, [])
 
       const feed = useCallback((payload) => {
@@ -1288,7 +1319,7 @@ window.__ModuleLoader__.load({
         setInputNotice('')
         setError('')
         setNotice(message)
-        statsRef.current = { received: 0, decoded: 0, dropped: 0, errors: 0, size: '' }
+        statsRef.current = { received: 0, decoded: 0, dropped: 0, errors: 0, size: '', wheels: 0 }
         let firstOutput = true
         let recoveryTimer = null
         let codecError = ''
@@ -1533,7 +1564,7 @@ window.__ModuleLoader__.load({
             ? h('div', { className: running ? 'rcc-frame' : 'rcc-frame rcc-frame-idle', ref: frameRef },
               h('canvas', {
                 className: 'rcc-canvas',
-                ref: canvasRef,
+                ref: attachWheel,
                 width: 640,
                 height: 360,
                 tabIndex: 0,
@@ -1596,7 +1627,8 @@ window.__ModuleLoader__.load({
             metric(t('dropped'), String(metrics.dropped)),
             metric(t('decodeErrors'), String(metrics.errors)),
             metric(t('decodedSize'), metrics.size === '' ? '—' : metrics.size),
-            metric(t('inputSent'), String(inputSent))),
+            metric(t('inputSent'), String(inputSent)),
+            metric(t('wheelSent'), String(metrics.wheels ?? 0))),
           h('div', { className: 'rcc-host', key: 'host' },
             hostState.requiresWindowsGui && !hostState.enabled ? null : h('label', { className: 'rcc-check' },
               h('input', {
@@ -1645,7 +1677,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'layout', 'locale', 'sidebarRight', 'sidebarRightTabs', 'shortcuts'],
       // 只给无头测试用：把纯映射函数暴露出来，好在没有浏览器时也能验证扫描码表。
-      __test: { videoStream, startupFrame, normalizePoint, isReleaseShortcut, SCANCODES, modifierBits, MAX_FRAME_BYTES, INPUT, firstAttempt, deviceRowState, css: CSS },
+      __test: { videoStream, startupFrame, wheelEvents, normalizePoint, isReleaseShortcut, SCANCODES, modifierBits, MAX_FRAME_BYTES, INPUT, firstAttempt, deviceRowState, css: CSS },
       apply(ctx) {
         guard('locale', () => {
           ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'rabbitcontrol-client: copy')
