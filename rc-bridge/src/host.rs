@@ -424,6 +424,8 @@ fn choose_host_transport(
         punch_secret: incoming.punch_secret.clone(),
         start_after_ms: incoming.start_after_ms,
         relay_fallback_after_ms: incoming.relay_fallback_after_ms,
+        peer_device_id: Some(incoming.peer_id.clone()),
+        ..P2pCandidates::default()
     };
     let candidates = p2p::filter_candidates(candidates, incoming.self_public_addr.as_deref());
     if choice == crate::TransportChoice::Auto {

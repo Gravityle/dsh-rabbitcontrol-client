@@ -8,7 +8,7 @@
  * 只用 node: 内置模块。不做解码、不碰 GPU——解码在浏览器侧用 WebCodecs。
  */
 import z from '@deepseek-ai/schemastery'
-import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs'
 import { isIPv6 } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -267,6 +267,7 @@ async function prepareSignalSession(ctx, query, resolution) {
       '--resolution', resolution, '--fps', String(fps), '--duration', duration, '--out', '-'],
     env: { ...process.env, RC_SIGNAL_TOKEN: token },
     acceptsInput: true,
+    caPath,
   }
 }
 
@@ -396,6 +397,12 @@ async function routeHandler(ctx, req, res) {
     if (active?.child === child) active = null
     const reason = `bridge exit code=${code} signal=${signal}`
     console.log(`[rabbitcontrol-client] 流结束：${reason}`)
+    // 服务端重装后 CA 会换，但缓存仍按地址保存：这里把陈旧 CA 清掉，下一次连接自动重新取，
+    // 免得用户一直卡在 BadSignature，却不知道要去清临时目录。
+    if (!headersSent && typeof plan.caPath === 'string' && /BadSignature|UnknownIssuer|certificate|Certificate|tls|TLS/.test(stderrTail)) {
+      try { rmSync(plan.caPath, { force: true }) } catch { /* 清不掉就仍按旧缓存失败 */ }
+      console.error(`[rabbitcontrol-client] 检出 TLS/证书失败，已清除该服务端地址的 CA 缓存：${plan.caPath}`)
+    }
     if (!res.destroyed && !res.writableEnded) {
       if (!headersSent) {
         sendHead(502, { 'content-type': 'application/json; charset=utf-8' })

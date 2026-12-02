@@ -476,6 +476,8 @@ pub fn run_signaling_client(
         punch_secret: grant.punch_secret.clone(),
         start_after_ms: grant.start_after_ms,
         relay_fallback_after_ms: grant.relay_fallback_after_ms,
+        peer_device_id: Some(options.target.clone()),
+        ..P2pCandidates::default()
     }, grant.self_public_addr.as_deref());
     let relay_of = |grant: &rc_client_core::signal_client::ConnectGrant, label: &str| -> Result<Box<dyn rc_net::Transport>, String> {
         eprintln!("rc-bridge 选路：{label} → 中继 {}", grant.relay_addr);

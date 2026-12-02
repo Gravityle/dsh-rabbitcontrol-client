@@ -43,7 +43,7 @@ pub fn connect(candidates: P2pCandidates, mtls: SessionMtlsBundle, relay_addr: &
             }?;
             let fp = connection.peer_mtls_identity().map(|id| id.cert_fingerprint_sha256.clone());
             if fp.is_none() { return Err("P2P candidate missing verified peer identity".into()); }
-            Ok(CandidateTransport { transport: Box::new(rc_client_core::signal_client::P2pHeldTransport::new(connection, port_hold)), kind: TransportPathKind::P2p, mtls_verified: true, peer_cert_fingerprint: fp })
+            Ok(CandidateTransport { transport: Box::new(crate::p2p::HeldP2p::new(connection, port_hold)), kind: TransportPathKind::P2p, mtls_verified: true, peer_cert_fingerprint: fp })
         })();
         let _ = tx.send(result);
     }).map_err(|e| e.to_string())?;
