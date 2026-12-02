@@ -65,6 +65,23 @@ fn display_cap(native: Resolution, request: Resolution) -> Resolution {
     Resolution::new(fit(native.width, request.width), fit(native.height, request.height))
 }
 
+/// H.264 硬件编码上限（VideoToolbox：H.264 硬件编码最大 4096x4096）。
+/// 超过这个尺寸编码器会在构造期直接拒绝，表现为握手阶段 `VideoToolbox 编码不可用`，
+/// 5K/6K 屏（例如 5120x2880）必须先在这里等比缩到上限内。
+const H264_HARDWARE_MAX: (u32, u32) = (4096, 4096);
+
+/// 把已裁定的会话尺寸等比压到编码器上限内（宽高都取偶数）。
+///
+/// @param size - `display_cap` 之后想用的尺寸。
+/// @param limit - 编码器允许的最大宽高。
+/// @returns 不超限时原样返回，否则等比缩小。
+fn clamp_to_encoder(size: Resolution, limit: (u32, u32)) -> Resolution {
+    if size.width <= limit.0 && size.height <= limit.1 { return size; }
+    let scale = (f64::from(limit.0) / f64::from(size.width)).min(f64::from(limit.1) / f64::from(size.height));
+    let fit = |v: u32, max: u32| (((f64::from(v) * scale).round() as u32 & !1).max(2)).min(max & !1);
+    Resolution::new(fit(size.width, limit.0), fit(size.height, limit.1))
+}
+
 /// 一次 clip host 的参数。
 pub struct ClipHostOptions {
     /// 监听地址（QUIC）。
@@ -492,8 +509,11 @@ fn serve_over(
         HostSource::Clip => clip_resolution(bytes.as_deref().ok_or("缺少片段数据")?, options.resolution)?,
         HostSource::Real => {
             let native = rc_client_core::platform::main_display_backing_resolution().ok_or("读取主显示器物理像素失败")?;
-            let cap = display_cap(native, options.resolution);
+            let cap = clamp_to_encoder(display_cap(native, options.resolution), H264_HARDWARE_MAX);
             eprintln!("rc-bridge 主显示器 {}x{} backing pixels，会话上限 {}x{}", native.width, native.height, cap.width, cap.height);
+            if cap.width < native.width || cap.height < native.height {
+                eprintln!("rc-bridge 会话尺寸已等比压到 H.264 硬件编码上限 {}x{} 内", H264_HARDWARE_MAX.0, H264_HARDWARE_MAX.1);
+            }
             cap
         }
     };
@@ -599,6 +619,21 @@ mod resolution_tests {
         let mut pending = VecDeque::new();
         collect_requests(&mut pending, || stream.next(), &VecDeque::from([("a".into(), "old".into())]));
         assert_eq!(pending, [req("a", "latest", true), req("b", "other", true)]);
+    }
+
+    #[test]
+    fn clamps_5k_to_h264_hardware_limit() {
+        // 5K 屏（5120x2880）必须缩到 4096x2304，否则 VideoToolbox 拒绝编码。
+        let capped = clamp_to_encoder(Resolution::new(5120, 2880), H264_HARDWARE_MAX);
+        assert_eq!(capped, Resolution::new(4096, 2304));
+        // 已在限内的尺寸不动。
+        let same = clamp_to_encoder(Resolution::new(2560, 1440), H264_HARDWARE_MAX);
+        assert_eq!(same, Resolution::new(2560, 1440));
+        // 6K 也按较长边收敛。
+        let six_k = clamp_to_encoder(Resolution::new(6016, 3384), H264_HARDWARE_MAX);
+        assert!(six_k.width <= 4096 && six_k.height <= 4096);
+        assert_eq!(six_k.width % 2, 0);
+        assert_eq!(six_k.height % 2, 0);
     }
 
     #[test]

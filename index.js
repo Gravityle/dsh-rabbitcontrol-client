@@ -8,7 +8,7 @@
  * 只用 node: 内置模块。不做解码、不碰 GPU——解码在浏览器侧用 WebCodecs。
  */
 import z from '@deepseek-ai/schemastery'
-import { appendFileSync, existsSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { isIPv6 } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -63,6 +63,10 @@ const SIGNAL_CERT_DIR = join(TMP, 'dsh-rabbitcontrol-certs')
 const SIGNAL_DEVICE_KEY = 'dsh-rabbitcontrol-client'
 /** 报错落盘位置。 */
 const REPORT_FILE = join(TMP, 'dsh-rabbitcontrol-client.log')
+/** 被控端日志落盘位置：出问题时能拿到对端完整 stderr，而不只是面板里的最后几行。 */
+const HOST_LOG_FILE = join(TMP, 'dsh-rabbitcontrol-host.log')
+/** 被控端日志上限，超过就重开，避免长期运行把临时目录堆满。 */
+const HOST_LOG_LIMIT = 4 * 1024 * 1024
 /** 输入路由：面板把键鼠事件 POST 到这里，转成边车的 stdin 成帧消息。 */
 const INPUT_PATH = '/rabbitcontrol-client/input'
 /** 宿主 → 边车的输入消息类型号，与 rc-bridge/src/input.rs 的 `INPUT_KIND` 一致。 */
@@ -579,6 +583,10 @@ async function startHost(ctx) {
   const remember = (line) => {
     host.log = [...host.log, line].slice(-20)
     if (/被控端错误：|error=Some\(/.test(line)) host.error = line.slice(0, 300)
+    try {
+      if (existsSync(HOST_LOG_FILE) && statSync(HOST_LOG_FILE).size > HOST_LOG_LIMIT) rmSync(HOST_LOG_FILE, { force: true })
+      appendFileSync(HOST_LOG_FILE, `${new Date().toISOString()} ${line}\n`)
+    } catch { /* 落盘失败不影响会话 */ }
   }
   const consume = (chunk) => {
     for (const line of String(chunk).split('\n')) {
