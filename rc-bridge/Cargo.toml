@@ -9,17 +9,17 @@ description = "RabbitControl 控制端边车：连上被控端，把编码后的
 
 [dependencies]
 # 与 rabbitcontrol-macos 使用同一 tag，保证协议一致。
-rc-types = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-capture = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-client-core = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-encode = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-input = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-decode = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-render = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-pipeline = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-net = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-proto = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
-rc-session = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.28" }
+rc-types = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-capture = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-client-core = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-encode = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-input = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-decode = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-render = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-pipeline = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-net = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-proto = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
+rc-session = { git = "https://github.com/TokenBoom/rabbitcontrol-core.git", tag = "v0.2.45" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 
@@ -31,11 +31,11 @@ incremental = false
 
 # 真实采集/编码（ScreenCaptureKit + VideoToolbox）只用于 macOS，且是可选项：
 # Windows 构建不带这个 feature，因此不会拉进任何 macOS 专用代码。
-# macOS v0.2.26 与 Core v0.2.28 配套；Apple Media v0.2.25 由上游及锁文件固定。
+# macOS main 7f9febc（含 display_native_resolution API）与 Core v0.2.45 配套；Apple Media 由上游及锁文件固定。
 [target.'cfg(target_os = "macos")'.dependencies]
-rc-platform-macos = { git = "https://github.com/TokenBoom/rabbitcontrol-macos.git", tag = "v0.2.26", optional = true }
+rc-platform-macos = { git = "https://github.com/TokenBoom/rabbitcontrol-macos.git", rev = "7f9febc", optional = true }
 # 真实输入注入（CGEvent）：被控端要把对端的鼠标键盘真正敲进本机，需要它。
-rc-input-macos = { git = "https://github.com/TokenBoom/rabbitcontrol-macos.git", tag = "v0.2.26", optional = true }
+rc-input-macos = { git = "https://github.com/TokenBoom/rabbitcontrol-macos.git", rev = "7f9febc", optional = true }
 
 [features]
 real-capture = ["dep:rc-platform-macos", "dep:rc-input-macos"]

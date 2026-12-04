@@ -82,6 +82,45 @@ fn clamp_to_encoder(size: Resolution, limit: (u32, u32)) -> Resolution {
     Resolution::new(fit(size.width, limit.0), fit(size.height, limit.1))
 }
 
+/// 帧缓冲超出面板原生像素（HiDPI 超采样）时的等比软封顶。
+///
+/// 与上游 `rc-client-core` 的 `cap_supersampled_backing` 语义保持一致：
+/// - 只在 `backing > native` 时生效，绝不把低于原生的缩放档反向放大；
+/// - 竖屏时先对齐面板朝向再比较；
+/// - 结果不跌破 1× 逻辑分辨率（`logical`）。
+///
+/// @param logical - 当前逻辑分辨率（点）。
+/// @param backing - WindowServer 合成帧缓冲像素。
+/// @param native - 面板原生像素；`None` 表示平台无法判定（虚拟屏/EDID 覆写等），此时原样返回帧缓冲。
+/// @returns 实际应采集的尺寸。
+fn cap_supersampled(logical: Resolution, backing: Resolution, native: Option<Resolution>) -> Resolution {
+    let Some(nat) = native.map(|r| r.to_even()) else { return backing };
+    if nat.width < 2 || nat.height < 2 { return backing; }
+    let nat_aligned = match (
+        binding_landscape(backing), binding_landscape(nat),
+    ) {
+        // 两者朝向相反（一方竖屏）时交换面板宽高再比较。
+        (Some(a), Some(b)) if a != b => Resolution::new(nat.height, nat.width),
+        _ => nat,
+    };
+    if backing.width <= nat_aligned.width && backing.height <= nat_aligned.height {
+        return backing;
+    }
+    let bound_w = backing.width.min(nat_aligned.width);
+    let bound_h = backing.height.min(nat_aligned.height);
+    let scale = (f64::from(bound_w) / f64::from(backing.width))
+        .min(f64::from(bound_h) / f64::from(backing.height));
+    let fit = |v: u32| ((f64::from(v) * scale).round() as u32 & !1).max(2);
+    let fitted = Resolution::new(fit(backing.width), fit(backing.height)).to_even();
+    if fitted.width <= logical.width || fitted.height <= logical.height { logical } else { fitted }
+}
+
+/// 严格非正方形时返回朝向（`true` 表示横向）；正方形或退化值返回 `None`。
+fn binding_landscape(size: Resolution) -> Option<bool> {
+    if size.width == size.height { return None; }
+    Some(size.width > size.height)
+}
+
 /// 一次 clip host 的参数。
 pub struct ClipHostOptions {
     /// 监听地址（QUIC）。
@@ -508,10 +547,21 @@ fn serve_over(
     let resolution = match options.source {
         HostSource::Clip => clip_resolution(bytes.as_deref().ok_or("缺少片段数据")?, options.resolution)?,
         HostSource::Real => {
-            let native = rc_client_core::platform::main_display_backing_resolution().ok_or("读取主显示器物理像素失败")?;
-            let cap = clamp_to_encoder(display_cap(native, options.resolution), H264_HARDWARE_MAX);
-            eprintln!("rc-bridge 主显示器 {}x{} backing pixels，会话上限 {}x{}", native.width, native.height, cap.width, cap.height);
-            if cap.width < native.width || cap.height < native.height {
+            let backing = rc_client_core::platform::main_display_backing_resolution().ok_or("读取主显示器物理像素失败")?;
+            let panel_native = rc_client_core::platform::main_display_native_resolution();
+            let logical = rc_client_core::platform::main_display_logical_resolution().unwrap_or(backing);
+            let effective = cap_supersampled(logical, backing, panel_native);
+            if effective.width < backing.width || effective.height < backing.height {
+                eprintln!(
+                    "rc-bridge 主显示器 {}x{} backing 超出面板原生 {}x{}（HiDPI 超采样），按面板像素采集 {}x{}",
+                    backing.width, backing.height,
+                    panel_native.map(|r| r.width).unwrap_or(0), panel_native.map(|r| r.height).unwrap_or(0),
+                    effective.width, effective.height
+                );
+            }
+            let cap = clamp_to_encoder(display_cap(effective, options.resolution), H264_HARDWARE_MAX);
+            eprintln!("rc-bridge 主显示器 {}x{} backing pixels，会话上限 {}x{}", backing.width, backing.height, cap.width, cap.height);
+            if cap.width < effective.width || cap.height < effective.height {
                 eprintln!("rc-bridge 会话尺寸已等比压到 H.264 硬件编码上限 {}x{} 内", H264_HARDWARE_MAX.0, H264_HARDWARE_MAX.1);
             }
             cap
@@ -619,6 +669,37 @@ mod resolution_tests {
         let mut pending = VecDeque::new();
         collect_requests(&mut pending, || stream.next(), &VecDeque::from([("a".into(), "old".into())]));
         assert_eq!(pending, [req("a", "latest", true), req("b", "other", true)]);
+    }
+
+    /// 真实显示器探测：`cargo test --features real-capture dump_display_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore = "读取真实显示器，只在 macOS 手工执行"]
+    fn dump_display_probe() {
+        register_real_backends().expect("注册平台后端");
+        let backing = rc_client_core::platform::main_display_backing_resolution();
+        let native = rc_client_core::platform::main_display_native_resolution();
+        let logical = rc_client_core::platform::main_display_logical_resolution();
+        println!("backing={backing:?} native={native:?} logical={logical:?}");
+        if let (Some(b), Some(l)) = (backing, logical) {
+            println!("effective={:?}", cap_supersampled(l, b, native));
+        }
+    }
+
+    #[test]
+    fn caps_supersampled_backing_to_panel() {
+        // 本机实况：2K 面板 + BetterDisplay 2× 超采样。
+        let logical = Resolution::new(2560, 1440);
+        let backing = Resolution::new(5120, 2880);
+        let native = Some(Resolution::new(2560, 1440));
+        assert_eq!(cap_supersampled(logical, backing, native), Resolution::new(2560, 1440));
+        // 无法判定面板原生（虚拟屏/EDID 覆写）时保持帧缓冲。
+        assert_eq!(cap_supersampled(logical, backing, None), backing);
+        // 低于原生的缩放档不得被反向放大。
+        let low = Resolution::new(2560, 1600);
+        assert_eq!(cap_supersampled(Resolution::new(1280, 800), low, Some(Resolution::new(3024, 1964))), low);
+        // 竖屏：面板朝向与帧缓冲相反时先对齐再比较。
+        let portrait = Resolution::new(1440, 2560);
+        assert_eq!(cap_supersampled(portrait, portrait, Some(Resolution::new(2560, 1440))), portrait);
     }
 
     #[test]

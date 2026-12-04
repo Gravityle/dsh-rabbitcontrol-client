@@ -7,14 +7,14 @@
 在 DeepSeek Harness 中把下面这句话发给助手，即可安装固定版本：
 
 ```text
-请用 plugin_manager 的 install_bundle 安装 https://github.com/Gravityle/dsh-rabbitcontrol-client/releases/download/v0.14.3/dsh-rabbitcontrol-client-0.14.3.tgz
+请用 plugin_manager 的 install_bundle 安装 https://github.com/Gravityle/dsh-rabbitcontrol-client/releases/download/v0.15.0/dsh-rabbitcontrol-client-0.15.0.tgz
 ```
 
 安装后打开左侧「远程桌面」，填写自己的 rc-server 地址并登录。包内附带 Apple Silicon Mac 和 Windows x64 边车，这两种平台可将 `bridgePath` 留空。
 
 ### 边车版本与构建
 
-本版随包边车使用 RabbitControl Core `v0.2.28`、macOS 平台库 `v0.2.26` 和 Apple Media `v0.2.25`，三者均为上游正式发布标签，由 `Cargo.lock` 固定到明确提交。打洞时通过 Core 公开的 `acquire_local_udp_port_for_p2p` 协调持久 UDP 探测端口，因此本版不再需要 vendored 补丁副本。个人仓库随版本提供 `rc-bridge/` Rust 源码、锁文件和 AGPL-3.0 许可证。进入该目录后，在 Apple Silicon Mac 上运行 `cargo build --locked --release --features real-capture`，在 Windows x64 上运行 `cargo build --locked --release`。发布构建使用 `--remap-path-prefix` 映射本机路径，macOS 产物另做 ad-hoc 签名。
+本版随包边车使用 RabbitControl Core `v0.2.45`、macOS 平台库 `main@7f9febc` 和 Apple Media（由上游锁文件固定），其中 Core 与 Apple Media 使用发布标签，macOS 固定到 `main` 的具体提交（上游尚未为该提交打 tag），三者都由 `Cargo.lock` 锁定。打洞时通过 Core 公开的 `acquire_local_udp_port_for_p2p` 协调持久 UDP 探测端口，因此本版不再需要 vendored 补丁副本。个人仓库随版本提供 `rc-bridge/` Rust 源码、锁文件和 AGPL-3.0 许可证。进入该目录后，在 Apple Silicon Mac 上运行 `cargo build --locked --release --features real-capture`，在 Windows x64 上运行 `cargo build --locked --release`。发布构建使用 `--remap-path-prefix` 映射本机路径，macOS 产物另做 ad-hoc 签名。
 
 ## 入口
 
@@ -65,6 +65,7 @@
 - 自动选路并行准备中继和 P2P，双方使用实际握手选择初始路径。具备切换能力的双端可把已验证的 P2P 候选升级为会话路径；旧端仍可建立普通会话。隔离回环测试通过延迟打洞，已观察到中继持续出帧后升级到 P2P，切换期间视频逐帧校验和输入通过；真实跨网 NAT 的效果仍待验证。面板链路徽标只在实际路径确认后更新。
 - 建议控制端和被控端同时更新。与旧版客户端互连时可回退到普通中继或 P2P，会受到旧端选路等待时间影响。
 - 5K/6K 屏（如 5120×2880）超出 H.264 硬件编码上限 4096×4096，被控端会自动等比压到上限内（5120×2880 → 4096×2304）。此前会直接报 `VideoToolbox 编码不可用`，表现为控制端 `disconnected while waiting for Welcome`。
+- HiDPI 超采样（如 2K 面板渲染 5120×2880 帧缓冲）时，按面板原生像素采集（`min(帧缓冲, 面板原生)`），不再白白多算 4 倍像素；低于原生的缩放档保持原样，不会被反向放大。平台无法判定面板原生（虚拟屏/EDID 覆写）时退回帧缓冲尺寸。
 - 被控端 stderr 会追加写入临时目录下的 `dsh-rabbitcontrol-host.log`，便于排查对端问题。
 - 服务端重装会导致 CA 变化。插件按服务端地址缓存 CA；若连接因证书校验失败且未出画面，会自动清除该地址的缓存，下一次连接重新取。
 - 本插件尚未接入原生应用的运行期定时 P2P 重探测及完整迟滞降级策略。服务端 `v0.1.13` 及此前的双向调度优化需要单独更新服务器，本插件安装包不部署服务器。浏览器继续使用 WebCodecs 解码，Apple Media 依赖升级不代表浏览器改用了 VideoToolbox 解码。
